@@ -13,12 +13,32 @@ from unittest.mock import Mock, patch
 
 import ldap
 import ldap.filter
+from ldap.controls import SimplePagedResultsControl
 from rfl.authentication.errors import LDAPAuthenticationError
 from rfl.authentication.ldap import LDAPAuthentifier
 
 
 class MockLDAPObject:
     pass
+
+
+def paged_connection(*pages, with_control=True):
+    """Return a mocked LDAPObject whose search_ext()/result3() methods return the
+    given pages of results. Each page is followed by a Simple Paged Results response
+    control with a cookie, except the last page which has an empty cookie. When
+    with_control is False, no response control is returned, like servers which do not
+    support paged results."""
+    connection = Mock(spec=ldap.ldapobject.LDAPObject)
+    connection.search_ext.return_value = 1
+    responses = []
+    for index, page in enumerate(pages):
+        controls = []
+        if with_control:
+            cookie = b"" if index == len(pages) - 1 else f"cookie{index}".encode()
+            controls.append(SimplePagedResultsControl(size=0, cookie=cookie))
+        responses.append((ldap.RES_SEARCH_RESULT, page, 1, controls))
+    connection.result3.side_effect = responses
+    return connection
 
 
 class TestLDAPAuthentifier(unittest.TestCase):
@@ -877,21 +897,99 @@ class TestLDAPAuthentifier(unittest.TestCase):
         )
 
     def test_list_user_dn(self):
-        connection = Mock(spec=ldap.ldapobject.LDAPObject)
-        connection.search_s.return_value = [
-            ("uid=john,ou=people,dc=corp,dc=org", {"uid": [b"john"]}),
-            ("uid=marie,ou=people,dc=corp,dc=org", {"uid": [b"marie"]}),
-        ]
+        connection = paged_connection(
+            [
+                ("uid=john,ou=people,dc=corp,dc=org", {"uid": [b"john"]}),
+                ("uid=marie,ou=people,dc=corp,dc=org", {"uid": [b"marie"]}),
+            ]
+        )
         results = self.authentifier._list_user_dn(connection)
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0], ("john", "uid=john,ou=people,dc=corp,dc=org"))
         self.assertEqual(results[1], ("marie", "uid=marie,ou=people,dc=corp,dc=org"))
+        connection.search_ext.assert_called_once()
+        args, kwargs = connection.search_ext.call_args
+        self.assertEqual(
+            args,
+            (
+                "ou=people,dc=corp,dc=org",
+                ldap.SCOPE_SUBTREE,
+                "(objectClass=posixAccount)",
+                ["uid"],
+            ),
+        )
+        (control,) = kwargs["serverctrls"]
+        self.assertIsInstance(control, SimplePagedResultsControl)
+        self.assertFalse(control.criticality)
+        self.assertEqual(control.size, 500)
+
+    def test_list_user_dn_multiple_pages(self):
+        cookies = []
+        connection = paged_connection(
+            [("uid=john,ou=people,dc=corp,dc=org", {"uid": [b"john"]})],
+            [("uid=marie,ou=people,dc=corp,dc=org", {"uid": [b"marie"]})],
+            [("uid=jane,ou=people,dc=corp,dc=org", {"uid": [b"jane"]})],
+        )
+        # Record the cookie of the control at each call, as the same control object
+        # is updated between calls.
+        connection.search_ext.side_effect = lambda *args, **kwargs: cookies.append(
+            kwargs["serverctrls"][0].cookie
+        )
+        results = self.authentifier._list_user_dn(connection)
+        self.assertEqual(
+            results,
+            [
+                ("john", "uid=john,ou=people,dc=corp,dc=org"),
+                ("marie", "uid=marie,ou=people,dc=corp,dc=org"),
+                ("jane", "uid=jane,ou=people,dc=corp,dc=org"),
+            ],
+        )
+        self.assertEqual(connection.search_ext.call_count, 3)
+        self.assertEqual(cookies, ["", b"cookie0", b"cookie1"])
+
+    def test_list_user_dn_custom_page_size(self):
+        self.authentifier.page_size = 50
+        connection = paged_connection(
+            [("uid=john,ou=people,dc=corp,dc=org", {"uid": [b"john"]})]
+        )
+        self.authentifier._list_user_dn(connection)
+        # Unpack call_args as a tuple, call_args.kwargs is not available before
+        # Python 3.8.
+        _, kwargs = connection.search_ext.call_args
+        self.assertEqual(kwargs["serverctrls"][0].size, 50)
+
+    def test_list_user_dn_no_paged_results_control(self):
+        # Server does not support paged results and ignores the non-critical control,
+        # all results are returned at once without response control.
+        connection = paged_connection(
+            [
+                ("uid=john,ou=people,dc=corp,dc=org", {"uid": [b"john"]}),
+                ("uid=marie,ou=people,dc=corp,dc=org", {"uid": [b"marie"]}),
+            ],
+            with_control=False,
+        )
+        results = self.authentifier._list_user_dn(connection)
+        self.assertEqual(len(results), 2)
+        connection.search_ext.assert_called_once()
+
+    def test_list_user_dn_size_limit_exceeded(self):
+        # Server enforces size limit on paged results, ldap module raises
+        # SIZELIMIT_EXCEEDED exception.
+        connection = Mock(spec=ldap.ldapobject.LDAPObject)
+        connection.result3.side_effect = ldap.SIZELIMIT_EXCEEDED("fail")
+        with self.assertRaisesRegex(
+            LDAPAuthenticationError,
+            r"^LDAP server size limit exceeded on users search in base "
+            r"ou=people,dc=corp,dc=org, the server size limit for paged results must "
+            r"be raised$",
+        ):
+            self.authentifier._list_user_dn(connection)
 
     def test_list_user_dn_not_found(self):
         connection = Mock(spec=ldap.ldapobject.LDAPObject)
         # When user DN is not found in LDAP, ldap module raises NO_SUCH_OBJECT
         # exception.
-        connection.search_s.side_effect = ldap.NO_SUCH_OBJECT("fail")
+        connection.search_ext.side_effect = ldap.NO_SUCH_OBJECT("fail")
         with self.assertRaisesRegex(
             LDAPAuthenticationError,
             r"^Unable to find user base ou=people,dc=corp,dc=org$",
@@ -899,8 +997,7 @@ class TestLDAPAuthentifier(unittest.TestCase):
             self.authentifier._list_user_dn(connection)
 
     def test_list_user_dn_no_result(self):
-        connection = Mock(spec=ldap.ldapobject.LDAPObject)
-        connection.search_s.return_value = []
+        connection = paged_connection([])
         with self.assertLogs("rfl", level="WARNING") as lc:
             results = self.authentifier._list_user_dn(connection)
             self.assertEqual(
@@ -913,13 +1010,14 @@ class TestLDAPAuthentifier(unittest.TestCase):
         self.assertEqual(len(results), 0)
 
     def test_list_user_dn_no_user_name_attribute(self):
-        connection = Mock(spec=ldap.ldapobject.LDAPObject)
         # All results miss the user name attribute, _list_user_dn() is expected to raise
         # LDAPAuthenticationError.
-        connection.search_s.return_value = [
-            ("uid=john,ou=people,dc=corp,dc=org", {}),
-            ("uid=jane,ou=people,dc=corp,dc=org", {}),
-        ]
+        connection = paged_connection(
+            [
+                ("uid=john,ou=people,dc=corp,dc=org", {}),
+                ("uid=jane,ou=people,dc=corp,dc=org", {}),
+            ]
+        )
         with self.assertRaisesRegex(
             LDAPAuthenticationError,
             r"^Unable to extract user uid from user entries$",
@@ -927,13 +1025,14 @@ class TestLDAPAuthentifier(unittest.TestCase):
             self.authentifier._list_user_dn(connection)
 
     def test_list_user_dn_missing_user_name_attribute(self):
-        connection = Mock(spec=ldap.ldapobject.LDAPObject)
         # At least one result has the user name attribute, _list_user_dn() must return
         # these results and log warning message for other dn that miss this attribute.
-        connection.search_s.return_value = [
-            ("uid=john,ou=people,dc=corp,dc=org", {}),
-            ("uid=jane,ou=people,dc=corp,dc=org", {"uid": [b"jane"]}),
-        ]
+        connection = paged_connection(
+            [
+                ("uid=john,ou=people,dc=corp,dc=org", {}),
+                ("uid=jane,ou=people,dc=corp,dc=org", {"uid": [b"jane"]}),
+            ]
+        )
         with self.assertLogs("rfl", level="INFO") as lc:
             results = self.authentifier._list_user_dn(connection)
 
@@ -1089,18 +1188,18 @@ class TestLDAPAuthentifier(unittest.TestCase):
         ):
             self.authentifier.users()
 
-    @patch.object(ldap.ldapobject.LDAPObject, "search_s")
-    def test_users_ldap_server_down_error(self, mock_search_s):
-        mock_search_s.side_effect = ldap.SERVER_DOWN("fail")
+    @patch.object(ldap.ldapobject.LDAPObject, "search_ext")
+    def test_users_ldap_server_down_error(self, mock_search_ext):
+        mock_search_ext.side_effect = ldap.SERVER_DOWN("fail")
         with self.assertRaisesRegex(
             LDAPAuthenticationError,
             rf"^LDAP server {self.authentifier.uri.geturl()} is unreachable: fail$",
         ):
             self.authentifier.users()
 
-    @patch.object(ldap.ldapobject.LDAPObject, "search_s")
-    def test_users_ldap_operations_error(self, mock_search_s):
-        mock_search_s.side_effect = ldap.OPERATIONS_ERROR("fail")
+    @patch.object(ldap.ldapobject.LDAPObject, "search_ext")
+    def test_users_ldap_operations_error(self, mock_search_ext):
+        mock_search_ext.side_effect = ldap.OPERATIONS_ERROR("fail")
         with self.assertRaisesRegex(
             LDAPAuthenticationError,
             r"^Operations error on users search: fail$",
@@ -1109,6 +1208,23 @@ class TestLDAPAuthentifier(unittest.TestCase):
 
 
 class TestLDAPAuthentifierInit(unittest.TestCase):
+    def test_page_size_default(self):
+        auth = LDAPAuthentifier(
+            uri=urllib.parse.urlparse("ldap://localhost"),
+            user_base="ou=people,dc=corp,dc=org",
+            group_base="ou=groups,dc=corp,dc=org",
+        )
+        self.assertEqual(auth.page_size, 500)
+
+    def test_page_size_custom(self):
+        auth = LDAPAuthentifier(
+            uri=urllib.parse.urlparse("ldap://localhost"),
+            user_base="ou=people,dc=corp,dc=org",
+            group_base="ou=groups,dc=corp,dc=org",
+            page_size=100,
+        )
+        self.assertEqual(auth.page_size, 100)
+
     def test_lookup_as_user_auto_bind_dn(self):
         # lookup_as_user is None, bind_dn and bind_password are set, should do lookup
         # with service credentials.
