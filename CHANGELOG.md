@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [unreleased]
+
+### Added
+
+- auth: Accept optional `page_size` on `LDAPAuthentifier` to control the number
+  of entries requested per page when listing users (#41).
+
+### Fixed
+
+- auth: Use LDAP Simple Paged Results control (RFC 2696) to list users in
+  `LDAPAuthentifier.users()`, so directories with more users than the server
+  size limit no longer fail with `ldap.SIZELIMIT_EXCEEDED`. When the server
+  still enforces a size limit on paged results, raise an explicit
+  `LDAPAuthenticationError` (#41).
+
 ## [1.10.0] - 2026-10-29
 
 ### Added

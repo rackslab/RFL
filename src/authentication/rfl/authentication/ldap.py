@@ -12,6 +12,7 @@ from typing import List, Optional, Tuple
 try:
     import ldap
     import ldap.filter
+    from ldap.controls import SimplePagedResultsControl
 except ImportError as err:
     raise ImportError("python-ldap is required for RFL LDAP Authentication") from err
 
@@ -21,6 +22,7 @@ from .user import AuthenticatedUser
 logger = logging.getLogger(__name__)
 
 INVALID_CREDENTIALS_MESSAGE = "Invalid user or password"
+DEFAULT_PAGE_SIZE = 500
 
 
 class LDAPAuthentifier:
@@ -43,6 +45,7 @@ class LDAPAuthentifier:
         lookup_user_dn: bool = False,
         lookup_as_user: Optional[bool] = True,
         trace_level: Optional[int] = None,
+        page_size: int = DEFAULT_PAGE_SIZE,
     ):
         self.uri = uri
         self.cacert = cacert
@@ -89,6 +92,9 @@ class LDAPAuthentifier:
         # non-empty. An invalid environment value is ignored with a warning. An
         # explicit argument overrides the environment variable. 0 disables tracing.
         self.trace_level = self._resolve_trace_level(trace_level)
+        # Number of entries requested per page with LDAP Simple Paged Results control
+        # (RFC 2696) when listing users.
+        self.page_size = page_size
 
     @staticmethod
     def _resolve_trace_level(trace_level: Optional[int]) -> int:
@@ -439,11 +445,46 @@ class LDAPAuthentifier:
             )
         return AuthenticatedUser(login=user, fullname=fullname, groups=groups)
 
+    def _paged_search(
+        self,
+        connection: ldap.ldapobject.LDAPObject,
+        base: str,
+        scope: int,
+        filterstr: str,
+        attrlist: List[str],
+    ) -> list:
+        """Search LDAP directory with Simple Paged Results control (RFC 2696) and
+        return all results, in the same format as LDAPObject.search_s(). The control
+        is not critical, servers which do not support it return all results at once,
+        as without the control."""
+        control = SimplePagedResultsControl(
+            criticality=False, size=self.page_size, cookie=""
+        )
+        results = []
+        while True:
+            msgid = connection.search_ext(
+                base, scope, filterstr, attrlist, serverctrls=[control]
+            )
+            _, data, _, response_controls = connection.result3(msgid)
+            results.extend(data)
+            cookie = None
+            for response_control in response_controls or []:
+                if response_control.controlType == ldap.CONTROL_PAGEDRESULTS:
+                    cookie = response_control.cookie
+                    break
+            # Stop when server does not send paged results control or when the
+            # returned cookie is empty, meaning the last page has been received.
+            if not cookie:
+                break
+            control.cookie = cookie
+        return results
+
     def _list_user_dn(self, connection):
         """Return list of all users name/pairs pairs in LDAP directory."""
         search_filter = f"(objectClass={self.user_class})"
         try:
-            results = connection.search_s(
+            results = self._paged_search(
+                connection,
                 self.user_base,
                 ldap.SCOPE_SUBTREE,
                 search_filter,
@@ -452,6 +493,12 @@ class LDAPAuthentifier:
         except ldap.NO_SUCH_OBJECT as err:
             raise LDAPAuthenticationError(
                 f"Unable to find user base {self.user_base}"
+            ) from err
+        except ldap.SIZELIMIT_EXCEEDED as err:
+            raise LDAPAuthenticationError(
+                f"LDAP server size limit exceeded on users search in base "
+                f"{self.user_base}, the server size limit for paged results must be "
+                "raised"
             ) from err
         except ldap.OPERATIONS_ERROR as err:
             raise LDAPAuthenticationError(
