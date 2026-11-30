@@ -20,6 +20,10 @@ and this project adheres to
   size limit no longer fail with `ldap.SIZELIMIT_EXCEEDED`. When the server
   still enforces a size limit on paged results, raise an explicit
   `LDAPAuthenticationError` (#41).
+- web: Answer HTTP/401 unauthorized instead of HTTP/403 forbidden in
+  `check_jwt` and `rbac_action` decorators when the request does not provide a
+  bearer token. HTTP/403 is still returned to authenticated users, including
+  anonymous tokens, not allowed to perform the action by the RBAC policy (#116).
 
 ## [1.10.0] - 2026-10-29
 

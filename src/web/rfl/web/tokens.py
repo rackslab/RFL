@@ -24,9 +24,9 @@ logger = logging.getLogger(__name__)
 
 def _get_token_user(request):
     """Return the user name as decoded in the token found in request autorization
-    headers. Raise a HTTP/403 forbidden error if the token cannot be decoded properly.
-    Return None if the authorization header is not found, which is assimilated to
-    anonymous user."""
+    headers. Raise a HTTP/401 unauthorized error if the authorization header is
+    malformed or if the token cannot be decoded properly. Return None if the
+    authorization header is not found, which is assimilated to anonymous user."""
 
     request.token = None
     request.user = None
@@ -56,7 +56,7 @@ def check_jwt(view):
         if request.user is None:
             logger.warning("Unauthorized access without bearer token")
             abort(
-                403,
+                401,
                 "Not allowed to access endpoint without bearer token",
             )
         return view(*args, **kwargs)
@@ -75,7 +75,7 @@ def rbac_action(action):
             if request.user is None:
                 logger.warning("Unauthorized access without bearer token")
                 abort(
-                    403,
+                    401,
                     "Not allowed to access endpoint without bearer token",
                 )
             # verify anonymous access
