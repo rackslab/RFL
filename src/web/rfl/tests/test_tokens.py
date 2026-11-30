@@ -172,26 +172,26 @@ class TestRFLTokenizedRBACWebApp(unittest.TestCase):
         self.assertEqual(response.json, "test no check")
 
         response = self.client.get("/check-jwt")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json, "Not allowed to access endpoint without bearer token"
         )
 
         response = self.client.get("/view-tasks")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json, "Not allowed to access endpoint without bearer token"
         )
 
         response = self.client.get("/launch-tasks")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json,
             "Not allowed to access endpoint without bearer token",
         )
 
         response = self.client.get("/edit-tasks")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json, "Not allowed to access endpoint without bearer token"
         )
@@ -205,26 +205,26 @@ class TestRFLTokenizedRBACWebApp(unittest.TestCase):
         self.assertEqual(response.json, "test no check")
 
         response = self.client.get("/check-jwt")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json, "Not allowed to access endpoint without bearer token"
         )
 
         response = self.client.get("/view-tasks")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json, "Not allowed to access endpoint without bearer token"
         )
 
         response = self.client.get("/launch-tasks")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json,
             "Not allowed to access endpoint without bearer token",
         )
 
         response = self.client.get("/edit-tasks")
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(
             response.json, "Not allowed to access endpoint without bearer token"
         )
